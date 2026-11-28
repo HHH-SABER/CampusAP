@@ -11,6 +11,7 @@ using CampusAP.Core.CampusAuth;
 using CampusAP.Core.Devices;
 using CampusAP.Core.Hotspot;
 using CampusAP.Core.Web;
+using Microsoft.Win32;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
@@ -101,6 +102,10 @@ public partial class MainViewModel : ObservableObject
         {
             System.Windows.Application.Current?.Dispatcher.Invoke(() => ApplyStatus(s));
         };
+
+        // 睡眠/唤醒自愈：睡眠时 Windows 停止热点失败会让 SoftAP 状态机卡死
+        // （WLAN-AutoConfig 8010/1168 与 Kernel-Power 睡眠事件逐秒对应，真机取证见 CHANGELOG 0.7.3）
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
     }
 
     partial void OnTtlSpoofChanged(bool value)
@@ -793,10 +798,7 @@ public partial class MainViewModel : ObservableObject
                 if (DateTime.UtcNow - _transitionSince > TimeSpan.FromSeconds(60))
                 {
                     _transitionSince = null;
-                    ApplyStatus(new HotspotStatus(HotspotState.Error, ClientCount,
-                        "热点长时间处于过渡状态（>60 秒）：系统或网卡驱动可能卡住。" +
-                        "请在 Windows 设置中手动开关一次移动热点复位，或重启电脑后重试。"));
-                    OnPropertyChanged(nameof(ToggleText));
+                    _ = TryAutoRepairAsync(); // 只报错不自愈（v0.7.2 行为）对睡眠导致的卡死无效，升级为自动修复
                 }
             }
             else
@@ -810,8 +812,118 @@ public partial class MainViewModel : ObservableObject
         timer.Start();
     }
 
-    /// <summary>Starting/Stopping 停留起始时间（轮询兜底：超 60 秒未收敛转 Error）</summary>
+    /// <summary>Starting/Stopping 停留起始时间（轮询兜底：超 60 秒未收敛转自愈流程）</summary>
     private DateTime? _transitionSince;
+
+    /// <summary>自愈进行中标记（防止看门狗与唤醒自愈并发叠加）</summary>
+    private bool _autoRepairing;
+
+    /// <summary>
+    /// InTransition 超时自愈：先软复位（带超时的后台 Stop），无效则引导一键提权重启 WLAN 服务。
+    /// 根因取证：睡眠时 Windows 停止热点失败（8010/1168），OperationalState 永久 InTransition，
+    /// 此后 StartTetheringAsync 在驱动层永不返回。
+    /// </summary>
+    private async Task TryAutoRepairAsync()
+    {
+        if (_autoRepairing || !CapabilityOk) return;
+        _autoRepairing = true;
+        OnPropertyChanged(nameof(ToggleText));
+        try
+        {
+            StatusText = "热点状态卡死（过渡态超 60 秒），正在自动复位…";
+            Core.Logging.Log.Info("看门狗：InTransition 超 60 秒，发起软复位");
+            await _backend.SoftResetAsync();
+            await Task.Delay(TimeSpan.FromSeconds(8)); // 留出收敛时间
+            var s = _backend.PeekStatus();
+            if (s.State is HotspotState.On or HotspotState.Off)
+            {
+                Core.Logging.Log.Info($"软复位生效：系统状态={s.State}");
+                ApplyStatus(new HotspotStatus(s.State, s.ClientCount,
+                    s.State == HotspotState.On ? "热点运行中（卡死状态已自动复位）" : "卡死状态已自动复位，热点未开启"));
+                OnPropertyChanged(nameof(ToggleText));
+                return;
+            }
+
+            Core.Logging.Log.Error($"软复位无效：系统状态仍为 {s.State}，需重启 WLAN 服务");
+            OfferWlanRepair();
+        }
+        catch (Exception ex)
+        {
+            Core.Logging.Log.Error("自动复位流程异常：" + ex);
+            StatusText = "自动复位失败：" + ex.Message;
+        }
+        finally
+        {
+            _autoRepairing = false;
+            OnPropertyChanged(nameof(ToggleText));
+        }
+    }
+
+    private void OfferWlanRepair()
+    {
+        if (State is HotspotState.On or HotspotState.Off) return; // 已恢复，无需引导
+        StatusText = "热点状态卡死且软复位无效：需以管理员重启 WLAN 服务";
+        OnPropertyChanged(nameof(ToggleText));
+        var choice = System.Windows.MessageBox.Show(
+            "检测到系统热点状态卡死（过渡态长时间未收敛）。\n\n" +
+            "常见诱因：笔记本睡眠时 Windows 停止热点失败（MT7922 等网卡的已知问题），\n" +
+            "此后无论从哪里开热点都会一直“正在开启”。\n\n" +
+            "可以以管理员身份重启 WLAN 服务修复（约 10 秒，Wi-Fi 会短暂断开重连）；\n" +
+            "重启电脑效果相同。\n\n是否立即修复？",
+            "热点状态卡死",
+            System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Warning);
+        if (choice != System.Windows.MessageBoxResult.Yes)
+        {
+            StatusText = "热点状态卡死：可稍后重启电脑复位，或重试本修复";
+            return;
+        }
+        try
+        {
+            ShellExecuteRunAs("--repair-wlan");
+            System.Windows.Application.Current.Shutdown(); // 与 --start-engine 流程一致：提权实例接管
+        }
+        catch
+        {
+            StatusText = "已取消管理员授权：可稍后重启电脑复位热点状态";
+        }
+    }
+
+    // ---- 睡眠唤醒自愈 ----
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Suspend)
+        {
+            Core.Logging.Log.Info("系统进入睡眠（若热点正在广播，唤醒后需关注 SoftAP 状态）");
+            return;
+        }
+        if (e.Mode != PowerModes.Resume) return;
+        Core.Logging.Log.Info("系统唤醒：12 秒后检查热点状态机是否卡死");
+        Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12)); // WLAN 重连需要时间
+                var app = System.Windows.Application.Current;
+                if (app is null) return;
+                app.Dispatcher.Invoke(() =>
+                {
+                    if (!CapabilityOk || IsBusy) return;
+                    var s = _backend.PeekStatus();
+                    if (s.State is HotspotState.Starting or HotspotState.Stopping)
+                    {
+                        Core.Logging.Log.Info($"唤醒后状态机卡死（{s.State}），进入自愈流程");
+                        _transitionSince = null;
+                        _ = TryAutoRepairAsync();
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Core.Logging.Log.Error("睡眠唤醒自愈流程异常：" + ex);
+            }
+        });
+    }
 
     private void RefreshDevices(bool forceRates = false)
     {

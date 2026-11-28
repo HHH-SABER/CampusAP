@@ -144,6 +144,18 @@ public sealed class TetheringBackend : IDisposable
         }
     }
 
+    /// <summary>
+    /// 后台软复位：对卡死的 SoftAP 发起一次带 15 秒超时的 Stop。
+    /// 是否生效由调用方回读 OperationalState 判断；无效则需重启 WLAN 服务（--repair-wlan）。
+    /// </summary>
+    public Task SoftResetAsync()
+    {
+        var manager = _manager;
+        if (manager is null) return Task.CompletedTask;
+        Logging.Log.Info($"热点软复位：发起后台 Stop（当前状态={manager.TetheringOperationalState}）");
+        return TryStopToResetAsync(manager);
+    }
+
     /// <summary>写入热点名称/密码/频段（已开启时系统会热更新广播）</summary>
     public async Task ApplyConfigAsync(string ssid, string password, HotspotBand band)
     {

@@ -3,6 +3,27 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本单源在 `Directory.Build.props`。
 
+## [0.7.3] - 2026-11-28
+
+### 修复
+
+- **"热点长时间处于过渡状态（>60 秒）"的真根因闭环：睡眠停热点失败**。事件取证：
+  WLAN-AutoConfig 8010（停止承载网络失败，ErrorCode=1168）与 Kernel-Power 睡眠事件
+  **逐秒对应**（11/25 23:49:10 睡眠 → 23:49:11 停止失败；11/27 00:03:43 睡眠 → 00:03:44
+  停止失败），睡眠时热点正在广播即触发，此后 `OperationalState` 永久 `InTransition`，
+  谁再开热点都在驱动层挂起。实测证明软件层单次 `StopTetheringAsync` 清不掉（20 秒无返回）。
+  - 轮询看门狗从"仅报错"升级为自愈：超 60 秒先软复位（`SoftResetAsync`），
+    8 秒后回读状态，恢复则自动回到正常流转
+  - 软复位无效时引导**一键提权重启 WLAN 服务**（`--repair-wlan` 参数，复用既有
+    ShellExecuteEx 提权链；`net stop/start wlansvc`，Wi-Fi 短暂断开重连）
+  - **睡眠唤醒自愈**：`SystemEvents.PowerModeChanged` Resume 后 12 秒检查状态机，
+    卡在过渡态即自动进入上述修复流程（睡眠是每天发生的，这是治本路径）
+- 热点开关全链路日志补齐软复位与提权修复的记录
+
+### 备注
+
+- 立即见效的替代方案仍是重启电脑；v0.7.1 的 30 秒超时保护保持不变
+
 ## [0.7.2] - 2026-10-26
 
 ### 修复
