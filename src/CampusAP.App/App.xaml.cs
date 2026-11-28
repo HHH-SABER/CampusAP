@@ -61,27 +61,61 @@ public partial class App : System.Windows.Application
         new MainWindow().Show();
     }
 
-    /// <summary>提权实例执行：重启 WLAN AutoConfig 服务以复位卡死的 SoftAP 状态机</summary>
+    /// <summary>提权实例执行：重启 WLAN/热点相关服务，复位卡死的 SoftAP 状态机。
+    /// 实测（2026-11-28）：仅重启 WlanSvc 不清 InTransition——状态机在 icssvc（移动热点服务）里，
+    /// 必须三件套一起重启。</summary>
     private static void RunWlanServiceRepair()
     {
         try
         {
-            Core.Logging.Log.Info("提权修复 WLAN：开始重启 WlanSvc");
-            // 用 ServiceController 而非 net.exe：无命令行拼接面（SAST 已拦过 net.exe 参数插值）
-            using var sc = new System.ServiceProcess.ServiceController("WlanSvc");
-            if (sc.Status == System.ServiceProcess.ServiceControllerStatus.Running)
-            {
-                sc.Stop();
-                sc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
-            }
-            sc.Start();
-            sc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+            Core.Logging.Log.Info("提权修复：开始重启 icssvc / SharedAccess / WlanSvc");
+            // 停止顺序：先热点与 ICS，再 WLAN 底层
+            StopServiceIfExists("icssvc", 15);
+            StopServiceIfExists("SharedAccess", 10);
+            StopServiceIfExists("WlanSvc", 15);
+
+            // 启动顺序：底层先行，依赖自动拉起
+            StartServiceAndWait("WlanSvc", 20);
+            StartServiceAndWait("SharedAccess", 15);
+            StartServiceAndWait("icssvc", 20);
             Thread.Sleep(3000); // 驱动重初始化
-            Core.Logging.Log.Info("提权修复 WLAN：WlanSvc 已重启");
+            Core.Logging.Log.Info("提权修复：服务三件套已重启完成");
         }
         catch (Exception ex)
         {
             Core.Logging.Log.Error("提权修复 WLAN 失败：" + ex);
+        }
+    }
+
+    private static void StopServiceIfExists(string name, int timeoutSec)
+    {
+        try
+        {
+            using var sc = new System.ServiceProcess.ServiceController(name);
+            if (sc.Status != System.ServiceProcess.ServiceControllerStatus.Running) return;
+            sc.Stop();
+            sc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(timeoutSec));
+            Core.Logging.Log.Info($"提权修复：{name} 已停止");
+        }
+        catch (Exception ex)
+        {
+            Core.Logging.Log.Warn($"停止服务 {name} 未成功（继续流程）：{ex.Message}");
+        }
+    }
+
+    private static void StartServiceAndWait(string name, int timeoutSec)
+    {
+        try
+        {
+            using var sc = new System.ServiceProcess.ServiceController(name);
+            if (sc.Status == System.ServiceProcess.ServiceControllerStatus.Running) return;
+            sc.Start();
+            sc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running, TimeSpan.FromSeconds(timeoutSec));
+            Core.Logging.Log.Info($"提权修复：{name} 已启动");
+        }
+        catch (Exception ex)
+        {
+            Core.Logging.Log.Warn($"启动服务 {name} 未成功（继续流程）：{ex.Message}");
         }
     }
 }

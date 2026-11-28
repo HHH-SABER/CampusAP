@@ -14,8 +14,9 @@
   谁再开热点都在驱动层挂起。实测证明软件层单次 `StopTetheringAsync` 清不掉（20 秒无返回）。
   - 轮询看门狗从"仅报错"升级为自愈：超 60 秒先软复位（`SoftResetAsync`），
     8 秒后回读状态，恢复则自动回到正常流转
-  - 软复位无效时引导**一键提权重启 WLAN 服务**（`--repair-wlan` 参数，复用既有
-    ShellExecuteEx 提权链；`net stop/start wlansvc`，Wi-Fi 短暂断开重连）
+  - 软复位无效时引导**一键提权重启服务三件套**（`--repair-wlan` 参数，复用既有
+    ShellExecuteEx 提权链）：icssvc（移动热点服务）→ SharedAccess → WlanSvc。
+    实测仅重启 WlanSvc 不清 InTransition——状态机在 icssvc 里，必须三件套齐动
   - **睡眠唤醒自愈**：`SystemEvents.PowerModeChanged` Resume 后 12 秒检查状态机，
     卡在过渡态即自动进入上述修复流程（睡眠是每天发生的，这是治本路径）
 - 热点开关全链路日志补齐软复位与提权修复的记录
