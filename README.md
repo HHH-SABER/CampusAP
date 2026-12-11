@@ -128,4 +128,4 @@ powershell -File 发布.ps1           # 单文件发布 + WinDivert 文件就位
 
 ## License
 
-[MIT](LICENSE)
+[GNU GPL-3.0](LICENSE)
